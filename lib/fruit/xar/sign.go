@@ -25,7 +25,6 @@ import (
 )
 
 // macOS can't validate the notary ticket of a pkg with a SHA-256 TOC checksum, so it's always SHA-1.
-// The classic RSA signature signs the checksum directly, so it's written only when signing with SHA-1.
 const tocHashType = crypto.SHA1
 
 type SignatureParams struct {
@@ -50,8 +49,7 @@ func Sign(ctx context.Context, r io.Reader, cert *certloader.Certificate, hashTy
 	}
 	origSigSize := removeSigs(toc)
 	// reserve space for new signatures and insert elements into TOC
-	isClassicSigned := hashType == tocHashType
-	newSigSize := reserveSignatures(toc, tocHashType, isClassicSigned, cert.Certificates)
+	newSigSize := reserveSignatures(toc, tocHashType, cert.Certificates)
 	// verify and discard remaining input files
 	heap := &streamReaderAt{r: r}
 	if err := checkFiles(toc, heap); err != nil {
@@ -67,7 +65,7 @@ func Sign(ctx context.Context, r io.Reader, cert *certloader.Certificate, hashTy
 	// write new header and TOC
 	newByteLen := 28 + len(ztocBytes) + int(newSigSize)
 	newBytes := bytes.NewBuffer(make([]byte, 0, newByteLen))
-	tssig, err := appendSignatures(ctx, newBytes, ztocBytes, uncompSize, newSigSize, cert, hashType, isClassicSigned)
+	tssig, err := appendSignatures(ctx, newBytes, ztocBytes, uncompSize, newSigSize, cert, hashType)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -106,7 +104,7 @@ func removeSigs(toc *etree.Element) (size int64) {
 }
 
 // add space for new signatures and return the heap space required for them
-func reserveSignatures(toc *etree.Element, hashType crypto.Hash, isClassicSigned bool, certs []*x509.Certificate) (newSigSize int64) {
+func reserveSignatures(toc *etree.Element, hashType crypto.Hash, certs []*x509.Certificate) (newSigSize int64) {
 	hashName := strings.ReplaceAll(strings.ToLower(hashType.String()), "-", "")
 	// encode cert chain
 	var b strings.Builder
@@ -130,7 +128,7 @@ func reserveSignatures(toc *etree.Element, hashType crypto.Hash, isClassicSigned
 	newSigSize += cksumSize
 	added := 1
 	// reserve space for classic signature
-	if n, ok := certs[0].PublicKey.(*rsa.PublicKey); ok && isClassicSigned {
+	if n, ok := certs[0].PublicKey.(*rsa.PublicKey); ok {
 		classicSize := int64(n.Size())
 		classicEl := newSigElement("signature", "RSA", newSigSize, classicSize, certText)
 		toc.InsertChildAt(added, classicEl)
@@ -197,7 +195,7 @@ func compress(doc *etree.Document) ([]byte, int64, error) {
 	return b.Bytes(), uncompSize, nil
 }
 
-func appendSignatures(ctx context.Context, out *bytes.Buffer, ztoc []byte, uncompSize, reservedSigSize int64, cert *certloader.Certificate, hashType crypto.Hash, isClassicSigned bool) (*pkcs9.TimestampedSignature, error) {
+func appendSignatures(ctx context.Context, out *bytes.Buffer, ztoc []byte, uncompSize, reservedSigSize int64, cert *certloader.Certificate, hashType crypto.Hash) (*pkcs9.TimestampedSignature, error) {
 	// write file header
 	hdr := fileHeader{
 		Magic:            xarMagic,
@@ -217,8 +215,16 @@ func appendSignatures(ctx context.Context, out *bytes.Buffer, ztoc []byte, uncom
 	out.Write(ztocHash)
 	usedSigSize += int64(len(ztocHash))
 	// classic signature
-	if _, ok := cert.Leaf.PublicKey.(*rsa.PublicKey); ok && isClassicSigned {
-		classicBytes, err := cert.Signer().Sign(rand.Reader, ztocHash, hashType)
+	// MDMs such as JumpCloud reject a pkg without the classic signature. A key that can't sign the SHA-1 checksum signs its hash instead,
+	// which macOS accepts.
+	if _, ok := cert.Leaf.PublicKey.(*rsa.PublicKey); ok {
+		classicDigest := ztocHash
+		if hashType != tocHashType {
+			h := hashType.New()
+			h.Write(ztocHash)
+			classicDigest = h.Sum(nil)
+		}
+		classicBytes, err := cert.Signer().Sign(rand.Reader, classicDigest, hashType)
 		if err != nil {
 			return nil, fmt.Errorf("signing xar TOC: %w", err)
 		}

@@ -22,24 +22,23 @@ import (
 func TestSign(t *testing.T) {
 	t.Parallel()
 	cert := testCertificate(t)
-	tests := []struct {
-		name            string
-		hashType        crypto.Hash
-		isClassicSigned bool
-	}{
-		{name: "sha256 signs the sha1 checksum with cms only", hashType: crypto.SHA256, isClassicSigned: false},
-		{name: "sha1 keeps the classic signature", hashType: crypto.SHA1, isClassicSigned: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+	for _, hashType := range []crypto.Hash{crypto.SHA256, crypto.SHA1} {
+		t.Run(hashType.String(), func(t *testing.T) {
 			t.Parallel()
-			signed := signPackage(t, cert, tt.hashType)
+			signed := signPackage(t, cert, hashType)
 
 			x, err := Open(signed, signed.Size())
 			require.NoError(t, err)
 			assert.Equal(t, crypto.SHA1, x.HashFunc)
 			assert.NotNil(t, x.CMSSignature)
-			assert.Equal(t, tt.isClassicSigned, x.ClassicSignature != nil)
+			require.NotNil(t, x.ClassicSignature)
+			classicDigest := x.TOCHash
+			if hashType != crypto.SHA1 {
+				h := hashType.New()
+				h.Write(x.TOCHash)
+				classicDigest = h.Sum(nil)
+			}
+			require.NoError(t, rsa.VerifyPKCS1v15(&cert.PrivateKey.(*rsa.PrivateKey).PublicKey, hashType, classicDigest, x.ClassicSignature))
 			_, err = x.Verify(false)
 			require.NoError(t, err)
 		})
