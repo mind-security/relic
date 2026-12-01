@@ -24,6 +24,10 @@ import (
 	"github.com/mind-security/relic/v8/lib/pkcs9"
 )
 
+// macOS validates a notary ticket only for a SHA-1 TOC checksum, as Apple's productsign writes. Gatekeeper rejects a notarized pkg with a SHA-256
+// checksum as unnotarized, and stapler fails with "Could not validate ticket". The CMS signature still uses the requested hash.
+const tocHashType = crypto.SHA1
+
 type SignatureParams struct {
 	HashFunc crypto.Hash
 }
@@ -102,7 +106,7 @@ func removeSigs(toc *etree.Element) (size int64) {
 
 // add space for new signatures and return the heap space required for them
 func reserveSignatures(toc *etree.Element, hashType crypto.Hash, certs []*x509.Certificate) (newSigSize int64) {
-	hashName := strings.ReplaceAll(strings.ToLower(hashType.String()), "-", "")
+	hashName := strings.ReplaceAll(strings.ToLower(tocHashType.String()), "-", "")
 	// encode cert chain
 	var b strings.Builder
 	certText := make([]string, len(certs))
@@ -119,13 +123,13 @@ func reserveSignatures(toc *etree.Element, hashType crypto.Hash, certs []*x509.C
 		certText[i] = b.String()
 	}
 	// reserve space for checksum
-	cksumSize := int64(hashType.Size())
+	cksumSize := int64(tocHashType.Size())
 	cksumEl := newSigElement("checksum", hashName, newSigSize, cksumSize, nil)
 	toc.InsertChildAt(0, cksumEl)
 	newSigSize += cksumSize
 	added := 1
-	// reserve space for classic signature
-	if n, ok := certs[0].PublicKey.(*rsa.PublicKey); ok {
+	// reserve space for classic signature, which signs the checksum with its own hash type
+	if n, ok := certs[0].PublicKey.(*rsa.PublicKey); ok && hashType == tocHashType {
 		classicSize := int64(n.Size())
 		classicEl := newSigElement("signature", "RSA", newSigSize, classicSize, certText)
 		toc.InsertChildAt(added, classicEl)
@@ -200,28 +204,19 @@ func appendSignatures(ctx context.Context, out *bytes.Buffer, ztoc []byte, uncom
 		Version:          1,
 		UncompressedSize: uncompSize,
 		CompressedSize:   int64(len(ztoc)),
-	}
-	switch hashType {
-	case crypto.SHA1:
-		hdr.HashType = hashSHA1
-	case crypto.SHA256:
-		hdr.HashType = hashSHA256
-	case crypto.SHA512:
-		hdr.HashType = hashSHA512
-	default:
-		return nil, fmt.Errorf("unsupported hash type %s", hashType)
+		HashType:         hashSHA1,
 	}
 	_ = binary.Write(out, binary.BigEndian, hdr)
 	out.Write(ztoc)
 	// write checksum
 	var usedSigSize int64
-	d := hashType.New()
+	d := tocHashType.New()
 	d.Write(ztoc)
 	ztocHash := d.Sum(nil)
 	out.Write(ztocHash)
 	usedSigSize += int64(len(ztocHash))
 	// classic signature
-	if _, ok := cert.Leaf.PublicKey.(*rsa.PublicKey); ok {
+	if _, ok := cert.Leaf.PublicKey.(*rsa.PublicKey); ok && hashType == tocHashType {
 		classicBytes, err := cert.Signer().Sign(rand.Reader, ztocHash, hashType)
 		if err != nil {
 			return nil, fmt.Errorf("signing xar TOC: %w", err)
