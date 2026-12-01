@@ -25,7 +25,8 @@ import (
 )
 
 // macOS validates a notary ticket only for a SHA-1 TOC checksum, as Apple's productsign writes. Gatekeeper rejects a notarized pkg with a SHA-256
-// checksum as unnotarized, and stapler fails with "Could not validate ticket". The CMS signature still uses the requested hash.
+// checksum as unnotarized, and stapler fails with "Could not validate ticket". The CMS signature still uses the requested hash, and the classic RSA
+// signature, which signs the checksum digest directly, is written only when the requested hash matches it.
 const tocHashType = crypto.SHA1
 
 type SignatureParams struct {
@@ -50,7 +51,8 @@ func Sign(ctx context.Context, r io.Reader, cert *certloader.Certificate, hashTy
 	}
 	origSigSize := removeSigs(toc)
 	// reserve space for new signatures and insert elements into TOC
-	newSigSize := reserveSignatures(toc, hashType, cert.Certificates)
+	isClassicSigned := hashType == tocHashType
+	newSigSize := reserveSignatures(toc, tocHashType, isClassicSigned, cert.Certificates)
 	// verify and discard remaining input files
 	heap := &streamReaderAt{r: r}
 	if err := checkFiles(toc, heap); err != nil {
@@ -66,7 +68,7 @@ func Sign(ctx context.Context, r io.Reader, cert *certloader.Certificate, hashTy
 	// write new header and TOC
 	newByteLen := 28 + len(ztocBytes) + int(newSigSize)
 	newBytes := bytes.NewBuffer(make([]byte, 0, newByteLen))
-	tssig, err := appendSignatures(ctx, newBytes, ztocBytes, uncompSize, newSigSize, cert, hashType)
+	tssig, err := appendSignatures(ctx, newBytes, ztocBytes, uncompSize, newSigSize, cert, hashType, isClassicSigned)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -105,8 +107,8 @@ func removeSigs(toc *etree.Element) (size int64) {
 }
 
 // add space for new signatures and return the heap space required for them
-func reserveSignatures(toc *etree.Element, hashType crypto.Hash, certs []*x509.Certificate) (newSigSize int64) {
-	hashName := strings.ReplaceAll(strings.ToLower(tocHashType.String()), "-", "")
+func reserveSignatures(toc *etree.Element, hashType crypto.Hash, isClassicSigned bool, certs []*x509.Certificate) (newSigSize int64) {
+	hashName := strings.ReplaceAll(strings.ToLower(hashType.String()), "-", "")
 	// encode cert chain
 	var b strings.Builder
 	certText := make([]string, len(certs))
@@ -123,13 +125,13 @@ func reserveSignatures(toc *etree.Element, hashType crypto.Hash, certs []*x509.C
 		certText[i] = b.String()
 	}
 	// reserve space for checksum
-	cksumSize := int64(tocHashType.Size())
+	cksumSize := int64(hashType.Size())
 	cksumEl := newSigElement("checksum", hashName, newSigSize, cksumSize, nil)
 	toc.InsertChildAt(0, cksumEl)
 	newSigSize += cksumSize
 	added := 1
-	// reserve space for classic signature, which signs the checksum with its own hash type
-	if n, ok := certs[0].PublicKey.(*rsa.PublicKey); ok && hashType == tocHashType {
+	// reserve space for classic signature
+	if n, ok := certs[0].PublicKey.(*rsa.PublicKey); ok && isClassicSigned {
 		classicSize := int64(n.Size())
 		classicEl := newSigElement("signature", "RSA", newSigSize, classicSize, certText)
 		toc.InsertChildAt(added, classicEl)
@@ -196,7 +198,7 @@ func compress(doc *etree.Document) ([]byte, int64, error) {
 	return b.Bytes(), uncompSize, nil
 }
 
-func appendSignatures(ctx context.Context, out *bytes.Buffer, ztoc []byte, uncompSize, reservedSigSize int64, cert *certloader.Certificate, hashType crypto.Hash) (*pkcs9.TimestampedSignature, error) {
+func appendSignatures(ctx context.Context, out *bytes.Buffer, ztoc []byte, uncompSize, reservedSigSize int64, cert *certloader.Certificate, hashType crypto.Hash, isClassicSigned bool) (*pkcs9.TimestampedSignature, error) {
 	// write file header
 	hdr := fileHeader{
 		Magic:            xarMagic,
@@ -216,7 +218,7 @@ func appendSignatures(ctx context.Context, out *bytes.Buffer, ztoc []byte, uncom
 	out.Write(ztocHash)
 	usedSigSize += int64(len(ztocHash))
 	// classic signature
-	if _, ok := cert.Leaf.PublicKey.(*rsa.PublicKey); ok && hashType == tocHashType {
+	if _, ok := cert.Leaf.PublicKey.(*rsa.PublicKey); ok && isClassicSigned {
 		classicBytes, err := cert.Signer().Sign(rand.Reader, ztocHash, hashType)
 		if err != nil {
 			return nil, fmt.Errorf("signing xar TOC: %w", err)
