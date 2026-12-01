@@ -24,9 +24,8 @@ import (
 	"github.com/mind-security/relic/v8/lib/pkcs9"
 )
 
-// macOS validates a notary ticket only for a SHA-1 TOC checksum, as Apple's productsign writes. Gatekeeper rejects a notarized pkg with a SHA-256
-// checksum as unnotarized, and stapler fails with "Could not validate ticket". The CMS signature still uses the requested hash, and the classic RSA
-// signature, which signs the checksum digest directly, is written only when the requested hash matches it.
+// macOS can't validate the notary ticket of a pkg with a SHA-256 TOC checksum, so it's always SHA-1.
+// The classic RSA signature signs the checksum directly, so it's written only when signing with SHA-1.
 const tocHashType = crypto.SHA1
 
 type SignatureParams struct {
