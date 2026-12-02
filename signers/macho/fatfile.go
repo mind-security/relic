@@ -6,19 +6,28 @@ import (
 	"io"
 	"os"
 
+	"github.com/mind-security/relic/v8/lib/certloader"
+	"github.com/mind-security/relic/v8/lib/fruit/machos"
 	"github.com/mind-security/relic/v8/lib/magic"
 	"github.com/mind-security/relic/v8/signers"
 )
 
-var fatVerifier = &signers.Signer{
+var fatSigner = &signers.Signer{
 	Name:      "mach-o-fat",
 	Magic:     magic.FileTypeMachOFat,
 	CertTypes: signers.CertTypeX509,
+	Transform: transform,
+	Sign:      signFat,
 	Verify:    verifyFatFile,
 }
 
 func init() {
-	signers.Register(fatVerifier)
+	addFlags(fatSigner)
+	signers.Register(fatSigner)
+}
+
+func signFat(r io.Reader, cert *certloader.Certificate, opts signers.SignOpts) ([]byte, error) {
+	return signWith(machos.SignFat, r, cert, opts)
 }
 
 func verifyFatFile(f *os.File, opts signers.VerifyOpts) ([]*signers.Signature, error) {

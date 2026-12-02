@@ -1,14 +1,17 @@
 package macho
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 
+	"github.com/mind-security/relic/v8/lib/binpatch"
 	"github.com/mind-security/relic/v8/lib/certloader"
 	"github.com/mind-security/relic/v8/lib/fruit/csblob"
 	"github.com/mind-security/relic/v8/lib/fruit/machos"
 	"github.com/mind-security/relic/v8/lib/magic"
+	"github.com/mind-security/relic/v8/lib/pkcs9"
 	"github.com/mind-security/relic/v8/signers"
 )
 
@@ -22,18 +25,28 @@ var signer = &signers.Signer{
 }
 
 func init() {
-	signer.Flags().String("bundle-id", "", "(Apple) app bundle ID")
-	signer.Flags().String("info-plist", "", "(Apple) Info.plist file to bind to the signature")
-	signer.Flags().String("entitlements", "", "(Apple) entitlements file to embed")
-	signer.Flags().Bool("hardened-runtime", true, "(Apple) enable hardened runtime")
-	signer.Flags().String("requirements", "", "(Apple) requirements file to embed (binary only)")
-	signer.Flags().String("resources", "", "(Apple) CodeResources file to bind to the signature")
+	addFlags(signer)
 	signers.Register(signer)
+}
+
+func addFlags(s *signers.Signer) {
+	s.Flags().String("bundle-id", "", "(Apple) app bundle ID")
+	s.Flags().String("info-plist", "", "(Apple) Info.plist file to bind to the signature")
+	s.Flags().String("entitlements", "", "(Apple) entitlements file to embed")
+	s.Flags().Bool("hardened-runtime", true, "(Apple) enable hardened runtime")
+	s.Flags().String("requirements", "", "(Apple) requirements file to embed (binary only)")
+	s.Flags().String("resources", "", "(Apple) CodeResources file to bind to the signature")
 }
 
 var fileArgs = []string{"info-plist", "entitlements", "requirements", "resources"}
 
 func sign(r io.Reader, cert *certloader.Certificate, opts signers.SignOpts) ([]byte, error) {
+	return signWith(machos.Sign, r, cert, opts)
+}
+
+type signFunc func(context.Context, io.Reader, *certloader.Certificate, *csblob.SignatureParams) (*binpatch.PatchSet, *pkcs9.TimestampedSignature, error)
+
+func signWith(signExec signFunc, r io.Reader, cert *certloader.Certificate, opts signers.SignOpts) ([]byte, error) {
 	args, exec, err := extractFiles(r)
 	if err != nil {
 		return nil, err
@@ -57,7 +70,7 @@ func sign(r io.Reader, cert *certloader.Certificate, opts signers.SignOpts) ([]b
 	if opts.Flags.GetBool("hardened-runtime") {
 		params.Flags |= csblob.FlagRuntime
 	}
-	patch, tsig, err := machos.Sign(opts.Context(), exec, cert, params)
+	patch, tsig, err := signExec(opts.Context(), exec, cert, params)
 	if err != nil {
 		return nil, err
 	}
